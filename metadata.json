@@ -1,0 +1,6 @@
+{
+  "name": "SheetQR — XLSX & QRIS Offline",
+  "description": "Aplikasi spreadsheet Android offline untuk import XLSX lengkap dengan rumus dan format sel, edit dan pewarnaan sel, scan kode QRIS real-time ke sel aktif, serta export kembali ke XLSX.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
