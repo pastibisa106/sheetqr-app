@@ -228,24 +228,46 @@ export const QrisScannerModal: React.FC<QrisScannerModalProps> = ({
     }
   }, [activeCellRef, autoInsertOcr, onApplyOcr]);
 
-  // Capture current live camera frame & extract text via offline OCR
+  // Capture current live camera frame (focused on center reticle) & extract text via offline OCR
   const handleCapturePhotoForOcr = async () => {
     const video = videoRef.current;
     if (!video || video.readyState < 2 || video.videoWidth === 0) {
-      // Fallback: open native Android camera capture input if live stream isn't active
       ocrPhotoInputRef.current?.click();
       return;
     }
 
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    const cw = video.clientWidth || vw;
+    const ch = video.clientHeight || vh;
+
+    // Account for object-cover cropping on the <video> element
+    const videoAspect = vw / vh;
+    const boxAspect = cw / ch;
+    let visibleW = vw;
+    let visibleH = vh;
+    if (videoAspect > boxAspect) {
+      visibleW = vh * boxAspect;
+    } else {
+      visibleH = vw / boxAspect;
+    }
+
+    // Focus crop inside the central ~82% x ~78% of the visible viewfinder (reticle zone)
+    const cropW = Math.max(160, Math.round(visibleW * 0.82));
+    const cropH = Math.max(120, Math.round(visibleH * 0.78));
+    const sx = Math.max(0, Math.round((vw - cropW) / 2));
+    const sy = Math.max(0, Math.round((vh - cropH) / 2));
+
     const canvas = document.createElement('canvas');
     const maxW = 1440;
-    const scale = Math.min(1, maxW / video.videoWidth);
-    canvas.width = Math.round(video.videoWidth * scale);
-    canvas.height = Math.round(video.videoHeight * scale);
+    const scale = Math.min(1.5, maxW / cropW);
+    canvas.width = Math.round(cropW * scale);
+    canvas.height = Math.round(cropH * scale);
+
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) return;
 
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    ctx.drawImage(video, sx, sy, cropW, cropH, 0, 0, canvas.width, canvas.height);
 
     // Check if there is also a QR code in the snapped frame
     const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);

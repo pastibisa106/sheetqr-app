@@ -1,4 +1,4 @@
-import { createWorker, Worker } from 'tesseract.js';
+import { createWorker, Page, Worker } from 'tesseract.js';
 
 export interface OcrExtractionResult {
   text: string;
@@ -10,9 +10,14 @@ export interface OcrExtractionResult {
 let cachedWorker: Worker | null = null;
 let cachedLangKey = '';
 
+/**
+ * Bradley-Roth adaptive local thresholding via integral image.
+ * Turns printed/label dark text crisp black on pure white while erasing
+ * colored textured backgrounds (e.g. packaging, powder, wood, plastic glare).
+ */
 function preprocessCanvasForOcr(source: HTMLCanvasElement): HTMLCanvasElement {
   const out = document.createElement('canvas');
-  const minWidth = 900;
+  const minWidth = 1000;
   const maxWidth = 1600;
   let scale = 1;
   if (source.width < minWidth) {
@@ -21,27 +26,122 @@ function preprocessCanvasForOcr(source: HTMLCanvasElement): HTMLCanvasElement {
     scale = maxWidth / source.width;
   }
 
-  out.width = Math.max(1, Math.round(source.width * scale));
-  out.height = Math.max(1, Math.round(source.height * scale));
+  const w = Math.max(1, Math.round(source.width * scale));
+  const h = Math.max(1, Math.round(source.height * scale));
+  out.width = w;
+  out.height = h;
 
   const ctx = out.getContext('2d', { willReadFrequently: true });
   if (!ctx) return source;
 
-  ctx.drawImage(source, 0, 0, out.width, out.height);
-  const imgData = ctx.getImageData(0, 0, out.width, out.height);
+  ctx.drawImage(source, 0, 0, w, h);
+  const imgData = ctx.getImageData(0, 0, w, h);
   const data = imgData.data;
 
-  // Grayscale + contrast stretch for clearer receipt/document OCR
-  for (let i = 0; i < data.length; i += 4) {
-    const lum = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-    const contrasted = Math.max(0, Math.min(255, (lum - 128) * 1.35 + 128));
-    data[i] = contrasted;
-    data[i + 1] = contrasted;
-    data[i + 2] = contrasted;
+  const totalPixels = w * h;
+  const lum = new Uint8Array(totalPixels);
+  const integral = new Int32Array(totalPixels);
+
+  for (let y = 0; y < h; y++) {
+    let rowSum = 0;
+    const rowOffset = y * w;
+    for (let x = 0; x < w; x++) {
+      const pIdx = (rowOffset + x) * 4;
+      const v = Math.round(
+        0.299 * data[pIdx] + 0.587 * data[pIdx + 1] + 0.114 * data[pIdx + 2]
+      );
+      lum[rowOffset + x] = v;
+      rowSum += v;
+      integral[rowOffset + x] = (y > 0 ? integral[(y - 1) * w + x] : 0) + rowSum;
+    }
+  }
+
+  const winSize = Math.max(18, Math.round(Math.min(w, h) / 22));
+  const halfWin = Math.floor(winSize / 2);
+  const t = 0.12;
+  const minLocalDelta = 15;
+
+  for (let y = 0; y < h; y++) {
+    const y1 = Math.max(0, y - halfWin);
+    const y2 = Math.min(h - 1, y + halfWin);
+    const rowOffset = y * w;
+    for (let x = 0; x < w; x++) {
+      const x1 = Math.max(0, x - halfWin);
+      const x2 = Math.min(w - 1, x + halfWin);
+      const count = (x2 - x1 + 1) * (y2 - y1 + 1);
+      const sum =
+        integral[y2 * w + x2] -
+        (y1 > 0 ? integral[(y1 - 1) * w + x2] : 0) -
+        (x1 > 0 ? integral[y2 * w + (x1 - 1)] : 0) +
+        (y1 > 0 && x1 > 0 ? integral[(y1 - 1) * w + (x1 - 1)] : 0);
+
+      const mean = sum / count;
+      const v = lum[rowOffset + x];
+      const isInk = v < mean * (1 - t) && mean - v > minLocalDelta;
+      const val = isInk ? 0 : 255;
+
+      const pIdx = (rowOffset + x) * 4;
+      data[pIdx] = val;
+      data[pIdx + 1] = val;
+      data[pIdx + 2] = val;
+      data[pIdx + 3] = 255;
+    }
   }
 
   ctx.putImageData(imgData, 0, 0);
   return out;
+}
+
+function extractCleanLines(page: Page): { lines: string[]; avgConfidence: number } {
+  const cleanLines: string[] = [];
+  const confidences: number[] = [];
+
+  for (const block of page.blocks || []) {
+    for (const para of block.paragraphs || []) {
+      for (const line of para.lines || []) {
+        if (line.confidence < 62) continue;
+
+        const goodWords = (line.words || []).filter((word) => {
+          const text = (word.text || '').trim();
+          if (!text) return false;
+          // Allow punctuation connectors like ':' or '-' inside high-confidence lines
+          if (/^[:/\-.]$/.test(text)) {
+            return word.confidence >= 55;
+          }
+          const alnumCount = (text.match(/[a-zA-Z0-9]/g) || []).length;
+          if (alnumCount === 0) return false;
+          // Drop single stray 1-char noise at low confidence
+          if (text.length === 1 && word.confidence < 75) return false;
+          return word.confidence >= 45;
+        });
+
+        const joined = goodWords.map((w) => w.text.trim()).join(' ').trim();
+        const totalAlnum = (joined.match(/[a-zA-Z0-9]/g) || []).length;
+        if (totalAlnum >= 2) {
+          cleanLines.push(joined);
+          confidences.push(line.confidence);
+        }
+      }
+    }
+  }
+
+  if (cleanLines.length > 0) {
+    const avg = Math.round(
+      confidences.reduce((sum, c) => sum + c, 0) / confidences.length
+    );
+    return { lines: cleanLines, avgConfidence: avg };
+  }
+
+  // Fallback if all lines were below strict threshold
+  const fallbackLines = (page.text || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => (l.match(/[a-zA-Z0-9]/g) || []).length >= 2);
+
+  return {
+    lines: fallbackLines,
+    avgConfidence: Math.round(page.confidence || 0),
+  };
 }
 
 export function extractNumericCandidates(text: string): number[] {
@@ -107,24 +207,24 @@ export async function extractTextFromCanvas(
       cachedLangKey = langs;
     }
 
-    onProgress?.(35, 'Memproses gambar...');
+    onProgress?.(35, 'Membersihkan latar & menajamkan teks...');
     const processed = preprocessCanvasForOcr(sourceCanvas);
-    const { data } = await cachedWorker.recognize(processed);
+    const { data } = await cachedWorker.recognize(
+      processed,
+      { rotateAuto: true },
+      { blocks: true }
+    );
 
-    const rawText = (data.text || '').trim();
-    const lines = rawText
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l.length > 0);
-
-    const numbers = extractNumericCandidates(rawText);
+    const { lines, avgConfidence } = extractCleanLines(data);
+    const cleanText = lines.join('\n').trim();
+    const numbers = extractNumericCandidates(cleanText);
     onProgress?.(100, 'Selesai');
 
     return {
-      text: rawText,
+      text: cleanText,
       lines,
       numbers,
-      confidence: Math.round(data.confidence || 0),
+      confidence: avgConfidence,
     };
   } catch (err) {
     if (cachedWorker) {
