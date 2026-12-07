@@ -12,7 +12,7 @@ import {
 import { FileHubModal } from './components/FileHubModal';
 import { FormatToolbar } from './components/FormatToolbar';
 import { FormulaBar } from './components/FormulaBar';
-import { QrisScannerModal } from './components/QrisScannerModal';
+import { OcrInsertPayload, QrisScannerModal } from './components/QrisScannerModal';
 import { SpreadsheetGrid } from './components/SpreadsheetGrid';
 import { TopBar } from './components/TopBar';
 import {
@@ -474,6 +474,83 @@ export default function App() {
     [activeCell, activeSheet.name, mutateWorkbook, showToast]
   );
 
+  // Offline OCR text / number -> active cell(s) insertion
+  const handleApplyOcr = useCallback(
+    (payload: OcrInsertPayload) => {
+      const targetRow = activeCell.r;
+      const targetCol = activeCell.c;
+      let summary = '';
+      let rowsWritten = 1;
+
+      mutateWorkbook((prev) => {
+        const sheets = prev.sheets.map((s, idx) => {
+          if (idx !== prev.activeSheetIndex) return s;
+          const nextCells = { ...s.cells };
+          let maxRow = s.rowCount;
+          let maxCol = s.colCount;
+
+          const writeOcrCell = (
+            r: number,
+            c: number,
+            val: CellPrimitive,
+            extraStyle?: Partial<CellStyle>
+          ) => {
+            const k = cellKey(r, c);
+            const prevCell = nextCells[k];
+            nextCells[k] = {
+              raw: val,
+              style: {
+                ...(prevCell?.style || {}),
+                ...(extraStyle || {}),
+              },
+            };
+            if (r + 3 > maxRow) maxRow = r + 3;
+            if (c + 2 > maxCol) maxCol = c + 2;
+          };
+
+          if (payload.mode === 'number' && payload.numberValue !== undefined) {
+            const prevCell = nextCells[cellKey(targetRow, targetCol)];
+            writeOcrCell(targetRow, targetCol, payload.numberValue, {
+              numFmt: prevCell?.style?.numFmt || '"Rp"#,##0',
+              align: 'right',
+            });
+            summary = `Rp ${payload.numberValue.toLocaleString('id-ID')}`;
+          } else if (payload.mode === 'lines' && payload.lines && payload.lines.length > 0) {
+            rowsWritten = payload.lines.length;
+            payload.lines.forEach((line, offset) => {
+              const parsed = parseInputToCell(line, nextCells[cellKey(targetRow + offset, targetCol)]?.style);
+              nextCells[cellKey(targetRow + offset, targetCol)] = parsed;
+              if (targetRow + offset + 3 > maxRow) maxRow = targetRow + offset + 3;
+            });
+            summary = `${payload.lines.length} baris teks`;
+          } else if (payload.text) {
+            const parsed = parseInputToCell(payload.text, nextCells[cellKey(targetRow, targetCol)]?.style);
+            nextCells[cellKey(targetRow, targetCol)] = parsed;
+            summary = payload.text.slice(0, 28);
+          }
+
+          return {
+            ...s,
+            rowCount: maxRow,
+            colCount: maxCol,
+            cells: nextCells,
+          };
+        });
+
+        return { ...prev, sheets };
+      });
+
+      showToast(
+        `Teks OCR masuk ke ${coordToCellRef(targetRow, targetCol)}: ${summary}`
+      );
+
+      if (payload.autoAdvance) {
+        setActiveCell({ r: targetRow + rowsWritten, c: targetCol });
+      }
+    },
+    [activeCell, mutateWorkbook, showToast]
+  );
+
   // Import XLSX
   const handleImportFile = async (file: File) => {
     const buffer = await file.arrayBuffer();
@@ -744,12 +821,13 @@ export default function App() {
         </div>
       )}
 
-      {/* QRIS Scanner Modal */}
+      {/* QRIS & OCR Scanner Modal */}
       <QrisScannerModal
         isOpen={isScannerOpen}
         activeCellRef={activeCellRef}
         onClose={() => setIsScannerOpen(false)}
         onApplyScan={handleApplyQrisScan}
+        onApplyOcr={handleApplyOcr}
       />
 
       {/* File Hub Modal */}
