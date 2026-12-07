@@ -79,11 +79,14 @@ export const QrisScannerModal: React.FC<QrisScannerModalProps> = ({
   const [isExtractingText, setIsExtractingText] = useState(false);
   const [ocrProgress, setOcrProgress] = useState(0);
   const [ocrStatus, setOcrStatus] = useState('');
+  const [ocrError, setOcrError] = useState<string | null>(null);
   const [ocrText, setOcrText] = useState('');
   const [ocrConfidence, setOcrConfidence] = useState<number | null>(null);
   const [ocrPreviewUrl, setOcrPreviewUrl] = useState<string | null>(null);
   const [ocrNumbers, setOcrNumbers] = useState<number[]>([]);
   const [galleryMode, setGalleryMode] = useState<'auto' | 'ocr'>('auto');
+  const [autoInsertOcr, setAutoInsertOcr] = useState(true);
+  const [ocrAutoInsertedCell, setOcrAutoInsertedCell] = useState<string | null>(null);
 
   // Simulator state
   const [simMerchant, setSimMerchant] = useState('KOPI KENANGAN JAYA');
@@ -91,6 +94,7 @@ export const QrisScannerModal: React.FC<QrisScannerModalProps> = ({
   const [simNominal, setSimNominal] = useState('65000');
   const simCanvasRef = useRef<HTMLCanvasElement>(null);
 
+  const scrollBodyRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const scanCanvasRef = useRef<HTMLCanvasElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -111,6 +115,8 @@ export const QrisScannerModal: React.FC<QrisScannerModalProps> = ({
     setOcrText('');
     setOcrNumbers([]);
     setOcrConfidence(null);
+    setOcrError(null);
+    setOcrAutoInsertedCell(null);
     if (ocrPreviewUrl) {
       URL.revokeObjectURL(ocrPreviewUrl);
       setOcrPreviewUrl(null);
@@ -167,9 +173,12 @@ export const QrisScannerModal: React.FC<QrisScannerModalProps> = ({
 
   const runOcrOnCanvas = useCallback(async (canvas: HTMLCanvasElement) => {
     setCameraError(null);
+    setOcrError(null);
+    setOcrAutoInsertedCell(null);
     setIsExtractingText(true);
     setOcrProgress(5);
     setOcrStatus('Menyiapkan foto...');
+    scrollBodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
 
     canvas.toBlob((blob) => {
       if (blob) {
@@ -191,19 +200,33 @@ export const QrisScannerModal: React.FC<QrisScannerModalProps> = ({
       }
 
       if (!result.text) {
-        setCameraError('Tidak ada teks yang terbaca jelas pada foto. Coba dekatkan kamera atau tambah pencahayaan.');
+        setOcrError('Tidak ada teks yang terbaca jelas pada foto. Coba dekatkan kamera atau tambah pencahayaan.');
       } else {
         setOcrText(result.text);
         setOcrNumbers(result.numbers);
         setOcrConfidence(result.confidence);
+
+        if (autoInsertOcr) {
+          const singleLineText = result.lines.join(' ');
+          // If user chose Nominal (Rp) mode and a currency number was found, prefer the largest detected amount when purely numeric or single line number
+          onApplyOcr({
+            mode: 'single',
+            text: singleLineText,
+            lines: result.lines,
+            autoAdvance: false,
+          });
+          setOcrAutoInsertedCell(activeCellRef);
+          setScanSuccessFlash(`Teks masuk ke ${activeCellRef}: ${singleLineText.slice(0, 32)}`);
+        }
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Gagal mengekstrak teks';
-      setCameraError(`Gagal memproses OCR offline: ${msg}`);
+      setOcrError(`Gagal memproses OCR offline: ${msg}`);
     } finally {
       setIsExtractingText(false);
+      scrollBodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
     }
-  }, []);
+  }, [activeCellRef, autoInsertOcr, onApplyOcr]);
 
   // Capture current live camera frame & extract text via offline OCR
   const handleCapturePhotoForOcr = async () => {
@@ -371,34 +394,73 @@ export const QrisScannerModal: React.FC<QrisScannerModalProps> = ({
     }
   };
 
-  const processUploadedFile = (file: File, forceOcr = false) => {
+  const processUploadedFile = async (file: File, forceOcr = false) => {
     setCameraError(null);
-    const img = new Image();
-    const url = URL.createObjectURL(file);
-    img.onload = async () => {
+    setOcrError(null);
+
+    const drawSourceToCanvas = async (): Promise<HTMLCanvasElement | null> => {
       const canvas = document.createElement('canvas');
       const maxDim = 1440;
-      const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
-      canvas.width = Math.round(img.width * scale);
-      canvas.height = Math.round(img.height * scale);
-      const ctx = canvas.getContext('2d');
-      if (ctx) {
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        const qr = !forceOcr && galleryMode === 'auto'
-          ? jsQR(imgData.data, canvas.width, canvas.height)
-          : null;
 
-        if (qr?.data) {
-          handleDecodedRaw(qr.data);
-        } else {
-          // Automatically run offline OCR text extraction on the photo!
-          await runOcrOnCanvas(canvas);
+      if (typeof createImageBitmap === 'function') {
+        try {
+          const bitmap = await createImageBitmap(file);
+          const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
+          canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+          canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+          }
+          bitmap.close();
+          return canvas;
+        } catch {
+          // Fallback to Image element
         }
       }
-      URL.revokeObjectURL(url);
+
+      return await new Promise<HTMLCanvasElement | null>((resolve) => {
+        const img = new Image();
+        const url = URL.createObjectURL(file);
+        img.onload = () => {
+          const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+          canvas.width = Math.max(1, Math.round(img.width * scale));
+          canvas.height = Math.max(1, Math.round(img.height * scale));
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          }
+          URL.revokeObjectURL(url);
+          resolve(canvas);
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(url);
+          resolve(null);
+        };
+        img.src = url;
+      });
     };
-    img.src = url;
+
+    const canvas = await drawSourceToCanvas();
+    if (!canvas) {
+      setOcrError('Gagal membaca file gambar.');
+      return;
+    }
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const qr =
+      !forceOcr && galleryMode === 'auto'
+        ? jsQR(imgData.data, canvas.width, canvas.height)
+        : null;
+
+    if (qr?.data) {
+      handleDecodedRaw(qr.data);
+    } else {
+      await runOcrOnCanvas(canvas);
+    }
   };
 
   const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -565,7 +627,7 @@ export const QrisScannerModal: React.FC<QrisScannerModalProps> = ({
         </div>
 
         {/* Scrollable Content */}
-        <div className="flex-1 overflow-y-auto p-4 space-y-3">
+        <div ref={scrollBodyRef} className="flex-1 overflow-y-auto p-4 space-y-3">
           {/* Hidden native camera input for Android fallback / direct photo capture */}
           <input
             ref={ocrPhotoInputRef}
@@ -602,23 +664,32 @@ export const QrisScannerModal: React.FC<QrisScannerModalProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 bg-slate-50 rounded-lg px-3 py-2 border border-slate-200">
-            <label className="inline-flex items-center gap-2 cursor-pointer">
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={autoInsertOcr}
+                onChange={(e) => setAutoInsertOcr(e.target.checked)}
+                className="rounded accent-emerald-600 w-4 h-4"
+              />
+              <span>Auto-input foto teks</span>
+            </label>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
               <input
                 type="checkbox"
                 checked={autoAdvance}
                 onChange={(e) => setAutoAdvance(e.target.checked)}
                 className="rounded accent-emerald-600 w-4 h-4"
               />
-              <span>Auto-turun baris setelah input</span>
+              <span>Auto-turun baris</span>
             </label>
-            <label className="inline-flex items-center gap-2 cursor-pointer">
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
               <input
                 type="checkbox"
                 checked={continuousMode}
                 onChange={(e) => setContinuousMode(e.target.checked)}
                 className="rounded accent-emerald-600 w-4 h-4"
               />
-              <span>Scan kontinyu</span>
+              <span>Kontinyu</span>
             </label>
           </div>
 
@@ -626,6 +697,19 @@ export const QrisScannerModal: React.FC<QrisScannerModalProps> = ({
             <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-medium text-emerald-800">
               <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
               <span className="truncate">{scanSuccessFlash}</span>
+            </div>
+          )}
+
+          {ocrError && (
+            <div className="flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl bg-rose-50 border border-rose-200 text-xs font-medium text-rose-800">
+              <span>{ocrError}</span>
+              <button
+                type="button"
+                onClick={() => setOcrError(null)}
+                className="text-rose-500 hover:text-rose-700 shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
           )}
 
@@ -650,25 +734,27 @@ export const QrisScannerModal: React.FC<QrisScannerModalProps> = ({
 
           {/* OCR Extracted Text Review & Insert Panel */}
           {ocrText && !isExtractingText && (
-            <div className="rounded-2xl border border-slate-200 bg-white p-3.5 space-y-3 shadow-xs">
+            <div className="rounded-2xl border border-emerald-200 bg-white p-3.5 space-y-3 shadow-xs">
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <ScanText className="w-4 h-4 text-emerald-600" />
-                  <span className="text-xs font-bold text-slate-900">
-                    Hasil Ekstrak Teks (OCR Offline)
+                <div className="flex items-center gap-2 min-w-0">
+                  <ScanText className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <span className="text-xs font-bold text-slate-900 truncate">
+                    {ocrAutoInsertedCell
+                      ? `Tersimpan ke Sel ${ocrAutoInsertedCell}`
+                      : 'Hasil Ekstrak Teks (OCR Offline)'}
                   </span>
                   {ocrConfidence !== null && (
-                    <span className="text-[11px] text-slate-500 tabular-nums">
-                      · Akurasi {ocrConfidence}%
+                    <span className="text-[11px] text-slate-500 tabular-nums shrink-0">
+                      · {ocrConfidence}%
                     </span>
                   )}
                 </div>
                 <button
                   type="button"
                   onClick={clearOcrState}
-                  className="text-xs text-slate-500 hover:text-rose-600 px-1.5 py-0.5"
+                  className="text-xs text-slate-500 hover:text-rose-600 px-1.5 py-0.5 shrink-0"
                 >
-                  Hapus
+                  Tutup Info
                 </button>
               </div>
 
@@ -677,7 +763,7 @@ export const QrisScannerModal: React.FC<QrisScannerModalProps> = ({
                   <img
                     src={ocrPreviewUrl}
                     alt="Pratinjau foto teks"
-                    className="w-20 h-24 object-cover rounded-lg border border-slate-200 shrink-0 bg-slate-100"
+                    className="w-18 h-22 object-cover rounded-lg border border-slate-200 shrink-0 bg-slate-100"
                   />
                 )}
                 <textarea
@@ -693,7 +779,7 @@ export const QrisScannerModal: React.FC<QrisScannerModalProps> = ({
               {ocrNumbers.length > 0 && (
                 <div className="space-y-1.5">
                   <p className="text-[11px] font-medium text-slate-600">
-                    Angka / Nominal terdeteksi (ketuk untuk langsung input angka ke {activeCellRef}):
+                    Angka terdeteksi (ketuk untuk ganti sel {activeCellRef} jadi angka):
                   </p>
                   <div className="flex flex-wrap gap-1.5">
                     {ocrNumbers.slice(0, 6).map((num) => (
@@ -719,7 +805,11 @@ export const QrisScannerModal: React.FC<QrisScannerModalProps> = ({
                   className="inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 transition-colors"
                 >
                   <FileText className="w-3.5 h-3.5" />
-                  <span>Masukkan ke Sel {activeCellRef}</span>
+                  <span>
+                    {ocrAutoInsertedCell
+                      ? `Perbarui Sel ${activeCellRef}`
+                      : `Masukkan ke Sel ${activeCellRef}`}
+                  </span>
                 </button>
 
                 <button
