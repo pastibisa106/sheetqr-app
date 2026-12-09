@@ -45,6 +45,20 @@ export async function saveActiveWorkbook(workbook: WorkbookData): Promise<void> 
   }
 }
 
+export async function saveWorkbookRecord(workbook: WorkbookData): Promise<void> {
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_WORKBOOKS, 'readwrite');
+      tx.objectStore(STORE_WORKBOOKS).put(workbook);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // ignore
+  }
+}
+
 export async function loadActiveWorkbook(): Promise<WorkbookData | null> {
   try {
     const db = await openDb();

@@ -2,6 +2,7 @@ import ExcelJS from 'exceljs';
 import {
   CellBorders,
   CellData,
+  CellImage,
   CellPrimitive,
   CellStyle,
   HorizontalAlign,
@@ -228,6 +229,16 @@ function decodeA1Range(rangeStr: string): MergedRange | null {
   };
 }
 
+function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const chunk = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...chunk);
+  }
+  return btoa(binary);
+}
+
 export async function importXlsxFile(
   buffer: ArrayBuffer,
   fileName: string
@@ -281,6 +292,59 @@ export async function importXlsxFile(
     for (const m of rawMerges) {
       const parsed = decodeA1Range(m);
       if (parsed) merges.push(parsed);
+    }
+
+    // Extract embedded images anchored to cells
+    try {
+      const wsImages = ws.getImages?.() || [];
+      for (const imgRef of wsImages) {
+        const imgAsset = workbook.getImage(Number(imgRef.imageId));
+        if (!imgAsset) continue;
+
+        const extRaw = String(imgAsset.extension || 'png').toLowerCase();
+        const extension: 'png' | 'jpeg' =
+          extRaw === 'jpg' || extRaw === 'jpeg' ? 'jpeg' : 'png';
+        const mime = extension === 'jpeg' ? 'image/jpeg' : 'image/png';
+
+        let base64Str = '';
+        if (imgAsset.base64) {
+          base64Str = imgAsset.base64.replace(/^data:image\/[^;]+;base64,/, '');
+        } else if (imgAsset.buffer) {
+          const u8 =
+            imgAsset.buffer instanceof Uint8Array
+              ? imgAsset.buffer
+              : new Uint8Array(imgAsset.buffer as ArrayBuffer);
+          base64Str = uint8ToBase64(u8);
+        }
+        if (!base64Str) continue;
+
+        const tl = imgRef.range?.tl as
+          | { nativeRow?: number; nativeCol?: number; row?: number; col?: number }
+          | undefined;
+        const r = Math.max(0, Math.floor(tl?.nativeRow ?? tl?.row ?? 0));
+        const c = Math.max(0, Math.floor(tl?.nativeCol ?? tl?.col ?? 0));
+        if (r + 1 > maxRow) maxRow = r + 1;
+        if (c + 1 > maxCol) maxCol = c + 1;
+
+        const k = cellKey(r, c);
+        const existing = cells[k] || { raw: null };
+        const cellImage: CellImage = {
+          dataUrl: `data:${mime};base64,${base64Str}`,
+          extension,
+          width: 120,
+          height: 90,
+          name: (imgAsset as ExcelJS.Image & { name?: string }).name,
+        };
+        cells[k] = {
+          ...existing,
+          image: cellImage,
+        };
+        if (!rowHeights[r] || rowHeights[r] < 88) {
+          rowHeights[r] = 92;
+        }
+      }
+    } catch {
+      // Ignore malformed image metadata in external XLSX files
     }
 
     return {
@@ -399,6 +463,47 @@ export async function exportXlsxFile(
               ? { style: 'thin', color: { argb: hexToExcelArgb(s.borders.left) } }
               : undefined,
           };
+        }
+      }
+      // Export embedded cell image if present
+      if (cellData.image?.dataUrl) {
+        const commaIdx = cellData.image.dataUrl.indexOf(',');
+        const base64Data =
+          commaIdx !== -1
+            ? cellData.image.dataUrl.slice(commaIdx + 1)
+            : cellData.image.dataUrl;
+        if (base64Data) {
+          try {
+            const imgId = workbook.addImage({
+              base64: base64Data,
+              extension: cellData.image.extension || 'jpeg',
+            });
+            const cellColW = sheet.colWidths[c] || 112;
+            const cellRowH = sheet.rowHeights[r] || 92;
+            const maxBoxW = Math.max(72, cellColW - 8);
+            const maxBoxH = Math.max(64, cellRowH - 8);
+            const aspect =
+              cellData.image.width > 0 && cellData.image.height > 0
+                ? cellData.image.width / cellData.image.height
+                : 1.33;
+            let fitW = maxBoxW;
+            let fitH = Math.round(fitW / aspect);
+            if (fitH > maxBoxH) {
+              fitH = maxBoxH;
+              fitW = Math.round(fitH * aspect);
+            }
+
+            ws.addImage(imgId, {
+              tl: { col: c + 0.04, row: r + 0.04 },
+              ext: { width: Math.max(32, fitW), height: Math.max(32, fitH) },
+              editAs: 'oneCell',
+            });
+            if (!sheet.rowHeights[r] || sheet.rowHeights[r] < 80) {
+              ws.getRow(r + 1).height = Math.max(68, Math.round((fitH + 10) / 1.33));
+            }
+          } catch {
+            // Skip invalid image data on export
+          }
         }
       }
     }

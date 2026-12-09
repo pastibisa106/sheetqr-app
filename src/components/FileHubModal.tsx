@@ -4,6 +4,8 @@ import {
   FileSpreadsheet,
   FolderPlus,
   History,
+  Pencil,
+  Save,
   Share2,
   Trash2,
   Upload,
@@ -20,6 +22,9 @@ interface FileHubModalProps {
   onImportFile: (file: File) => Promise<void>;
   onCreateBlank: () => void;
   onLoadSampleQris: () => void;
+  onSaveCurrent: () => void;
+  onRenameCurrent: () => void;
+  onRenameSavedWorkbook: (wb: WorkbookData) => void;
   onSelectSavedWorkbook: (wb: WorkbookData) => void;
   onDeleteSavedWorkbook: (id: string) => void;
   onExportXlsx: () => void;
@@ -35,6 +40,9 @@ export const FileHubModal: React.FC<FileHubModalProps> = ({
   onImportFile,
   onCreateBlank,
   onLoadSampleQris,
+  onSaveCurrent,
+  onRenameCurrent,
+  onRenameSavedWorkbook,
   onSelectSavedWorkbook,
   onDeleteSavedWorkbook,
   onExportXlsx,
@@ -164,6 +172,29 @@ export const FileHubModal: React.FC<FileHubModalProps> = ({
                 </button>
               </div>
 
+              {/* Save & Rename Active File */}
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={onSaveCurrent}
+                  className="flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-800 text-xs font-semibold hover:bg-emerald-100 transition-colors"
+                >
+                  <Save className="w-4 h-4 text-emerald-600" />
+                  <span>Simpan (Save)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onRenameCurrent();
+                  }}
+                  className="flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl border border-slate-200 bg-white text-slate-800 text-xs font-semibold hover:bg-slate-50 transition-colors"
+                >
+                  <Pencil className="w-4 h-4 text-slate-600" />
+                  <span>Ubah Nama (Rename)</span>
+                </button>
+              </div>
+
               {/* Export & Quick Templates */}
               <div className="grid grid-cols-2 gap-2">
                 <button
@@ -268,16 +299,26 @@ export const FileHubModal: React.FC<FileHubModalProps> = ({
                               })}
                             </div>
                           </button>
-                          {!isCurrent && (
+                          <div className="flex items-center gap-1 shrink-0">
                             <button
                               type="button"
-                              onClick={() => onDeleteSavedWorkbook(wb.id)}
-                              className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
-                              title="Hapus dari penyimpanan offline"
+                              onClick={() => onRenameSavedWorkbook(wb)}
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-emerald-700 hover:bg-emerald-50"
+                              title="Ubah nama file (Rename)"
                             >
-                              <Trash2 className="w-4 h-4" />
+                              <Pencil className="w-4 h-4" />
                             </button>
-                          )}
+                            {!isCurrent && (
+                              <button
+                                type="button"
+                                onClick={() => onDeleteSavedWorkbook(wb.id)}
+                                className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                                title="Hapus dari penyimpanan offline"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            )}
+                          </div>
                         </div>
                       );
                     })}

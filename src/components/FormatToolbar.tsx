@@ -4,7 +4,10 @@ import {
   AlignLeft,
   AlignRight,
   Bold,
+  ClipboardCopy,
+  ClipboardPaste,
   Eraser,
+  ImagePlus,
   Italic,
   PaintBucket,
   Plus,
@@ -40,7 +43,12 @@ const TEXT_COLORS = [
 
 interface FormatToolbarProps {
   currentStyle?: CellStyle;
+  hasImage?: boolean;
+  hasClipboard?: boolean;
   onUpdateStyle: (patch: Partial<CellStyle>) => void;
+  onOpenInsertImage: () => void;
+  onCopy: () => void;
+  onPaste: () => void;
   onClearCell: () => void;
   onAddRow: () => void;
   onAddCol: () => void;
@@ -48,7 +56,12 @@ interface FormatToolbarProps {
 
 export const FormatToolbar: React.FC<FormatToolbarProps> = ({
   currentStyle,
+  hasImage,
+  hasClipboard,
   onUpdateStyle,
+  onOpenInsertImage,
+  onCopy,
+  onPaste,
   onClearCell,
   onAddRow,
   onAddCol,
@@ -99,6 +112,21 @@ export const FormatToolbar: React.FC<FormatToolbarProps> = ({
             className="w-3.5 h-1 rounded-full shrink-0"
             style={{ backgroundColor: activeText }}
           />
+        </button>
+
+        {/* Insert Image Button */}
+        <button
+          type="button"
+          onClick={onOpenInsertImage}
+          className={`inline-flex items-center gap-1.5 px-2.5 h-8 rounded-md text-xs font-medium border transition-colors whitespace-nowrap shrink-0 ${
+            hasImage
+              ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+              : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+          }`}
+          title="Sisipkan Gambar ke Sel (Insert Image)"
+        >
+          <ImagePlus className="w-3.5 h-3.5 text-emerald-600" />
+          <span>Gambar</span>
         </button>
 
         <div className="w-px h-5 bg-slate-200 mx-0.5 shrink-0" />
@@ -208,6 +236,29 @@ export const FormatToolbar: React.FC<FormatToolbarProps> = ({
 
         <div className="w-px h-5 bg-slate-200 mx-0.5 shrink-0" />
 
+        {/* Copy / Paste */}
+        <button
+          type="button"
+          onClick={onCopy}
+          className="w-8 h-8 inline-flex items-center justify-center rounded-md border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 shrink-0"
+          title="Salin sel/blok aktif"
+        >
+          <ClipboardCopy className="w-3.5 h-3.5" />
+        </button>
+        {hasClipboard && (
+          <button
+            type="button"
+            onClick={onPaste}
+            className="inline-flex items-center gap-1 px-2 h-8 rounded-md border border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-xs font-medium whitespace-nowrap shrink-0"
+            title="Tempel hasil salinan ke sel aktif"
+          >
+            <ClipboardPaste className="w-3.5 h-3.5" />
+            <span>Tempel</span>
+          </button>
+        )}
+
+        <div className="w-px h-5 bg-slate-200 mx-0.5 shrink-0" />
+
         {/* Sheet Row / Col & Clear */}
         <button
           type="button"
@@ -229,7 +280,7 @@ export const FormatToolbar: React.FC<FormatToolbarProps> = ({
           type="button"
           onClick={onClearCell}
           className="inline-flex items-center gap-1 px-2.5 h-8 rounded-md border border-slate-200 bg-white text-xs font-medium text-rose-600 hover:bg-rose-50 whitespace-nowrap shrink-0"
-          title="Hapus isi sel aktif"
+          title="Hapus isi sel atau blok aktif"
         >
           <Eraser className="w-3.5 h-3.5" />
           <span className="hidden sm:inline">Hapus</span>

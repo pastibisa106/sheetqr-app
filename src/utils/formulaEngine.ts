@@ -1,5 +1,5 @@
 import { DetailedCellError, HyperFormula } from 'hyperformula';
-import { CellPrimitive, SheetData, WorkbookData } from '../types/spreadsheet';
+import { CellCoord, CellPrimitive, CellRange, SheetData, WorkbookData } from '../types/spreadsheet';
 
 export function colIndexToLetter(index: number): string {
   let result = '';
@@ -31,6 +31,80 @@ export function cellKey(r: number, c: number): string {
 export function parseCellKey(key: string): { r: number; c: number } {
   const [r, c] = key.split(',').map(Number);
   return { r, c };
+}
+
+export interface NormalizedRange {
+  minR: number;
+  maxR: number;
+  minC: number;
+  maxC: number;
+}
+
+export function normalizeRange(range: CellRange): NormalizedRange {
+  return {
+    minR: Math.min(range.start.r, range.end.r),
+    maxR: Math.max(range.start.r, range.end.r),
+    minC: Math.min(range.start.c, range.end.c),
+    maxC: Math.max(range.start.c, range.end.c),
+  };
+}
+
+export function isMultiCellRange(range: CellRange): boolean {
+  return range.start.r !== range.end.r || range.start.c !== range.end.c;
+}
+
+export function formatRangeRef(range: CellRange): string {
+  const { minR, maxR, minC, maxC } = normalizeRange(range);
+  if (minR === maxR && minC === maxC) {
+    return coordToCellRef(minR, minC);
+  }
+  return `${coordToCellRef(minR, minC)}:${coordToCellRef(maxR, maxC)}`;
+}
+
+export function parseCellRef(ref: string): CellCoord | null {
+  const match = ref.trim().toUpperCase().match(/^([A-Z]{1,3})(\d{1,6})$/);
+  if (!match) return null;
+  const c = letterToColIndex(match[1]);
+  const r = parseInt(match[2], 10) - 1;
+  if (r < 0 || c < 0) return null;
+  return { r, c };
+}
+
+export function parseRangeInput(
+  input: string,
+  maxRows: number,
+  maxCols: number
+): { activeCell: CellCoord; range: CellRange } | null {
+  const cleaned = input.trim().toUpperCase().replace(/\s+/g, '');
+  if (!cleaned) return null;
+  const parts = cleaned.split(':');
+  if (parts.length === 1) {
+    const coord = parseCellRef(parts[0]);
+    if (!coord) return null;
+    const clamped: CellCoord = {
+      r: Math.min(Math.max(0, coord.r), Math.max(0, maxRows - 1)),
+      c: Math.min(Math.max(0, coord.c), Math.max(0, maxCols - 1)),
+    };
+    return { activeCell: clamped, range: { start: clamped, end: clamped } };
+  }
+  if (parts.length === 2) {
+    const start = parseCellRef(parts[0]);
+    const end = parseCellRef(parts[1]);
+    if (!start || !end) return null;
+    const clampedStart: CellCoord = {
+      r: Math.min(Math.max(0, start.r), Math.max(0, maxRows - 1)),
+      c: Math.min(Math.max(0, start.c), Math.max(0, maxCols - 1)),
+    };
+    const clampedEnd: CellCoord = {
+      r: Math.min(Math.max(0, end.r), Math.max(0, maxRows - 1)),
+      c: Math.min(Math.max(0, end.c), Math.max(0, maxCols - 1)),
+    };
+    return {
+      activeCell: clampedStart,
+      range: { start: clampedStart, end: clampedEnd },
+    };
+  }
+  return null;
 }
 
 export function evaluateWorkbook(

@@ -24,11 +24,20 @@ export interface CellStyle {
 
 export type CellPrimitive = string | number | boolean | null;
 
+export interface CellImage {
+  dataUrl: string;
+  extension: 'png' | 'jpeg';
+  width: number;
+  height: number;
+  name?: string;
+}
+
 export interface CellData {
   raw: CellPrimitive;
   formula?: string;
   cachedResult?: CellPrimitive;
   style?: CellStyle;
+  image?: CellImage;
 }
 
 export interface MergedRange {
@@ -58,6 +67,11 @@ export interface WorkbookData {
 export interface CellCoord {
   r: number;
   c: number;
+}
+
+export interface CellRange {
+  start: CellCoord;
+  end: CellCoord;
 }
 
 export interface QrisParsedData {

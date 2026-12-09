@@ -1,8 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Check, Eye, EyeOff, Redo2, Undo2, X } from 'lucide-react';
 
 interface FormulaBarProps {
-  activeCellRef: string;
+  activeRangeRef: string;
   rawInputValue: string;
   hasFormula: boolean;
   showFormulas: boolean;
@@ -12,10 +12,11 @@ interface FormulaBarProps {
   onUndo: () => void;
   onRedo: () => void;
   onCommitValue: (value: string) => void;
+  onNavigateRange: (rangeText: string) => boolean;
 }
 
 export const FormulaBar: React.FC<FormulaBarProps> = ({
-  activeCellRef,
+  activeRangeRef,
   rawInputValue,
   hasFormula,
   showFormulas,
@@ -25,13 +26,24 @@ export const FormulaBar: React.FC<FormulaBarProps> = ({
   onUndo,
   onRedo,
   onCommitValue,
+  onNavigateRange,
 }) => {
   const [draft, setDraft] = useState(rawInputValue);
   const [isFocused, setIsFocused] = useState(false);
 
+  const [nameBoxDraft, setNameBoxDraft] = useState(activeRangeRef);
+  const [isNameBoxFocused, setIsNameBoxFocused] = useState(false);
+  const nameBoxInputRef = useRef<HTMLInputElement>(null);
+
   useEffect(() => {
     setDraft(rawInputValue);
-  }, [rawInputValue, activeCellRef]);
+  }, [rawInputValue, activeRangeRef]);
+
+  useEffect(() => {
+    if (!isNameBoxFocused) {
+      setNameBoxDraft(activeRangeRef);
+    }
+  }, [activeRangeRef, isNameBoxFocused]);
 
   const handleCommit = () => {
     if (draft !== rawInputValue) {
@@ -45,19 +57,60 @@ export const FormulaBar: React.FC<FormulaBarProps> = ({
     setIsFocused(false);
   };
 
+  const handleNameBoxCommit = () => {
+    const trimmed = nameBoxDraft.trim().toUpperCase();
+    if (trimmed && trimmed !== activeRangeRef) {
+      const ok = onNavigateRange(trimmed);
+      if (!ok) {
+        setNameBoxDraft(activeRangeRef);
+      }
+    } else {
+      setNameBoxDraft(activeRangeRef);
+    }
+    setIsNameBoxFocused(false);
+  };
+
+  const isRangeDisplay = activeRangeRef.includes(':') || isNameBoxFocused;
+
   return (
     <div className="flex items-center gap-1.5 px-2 sm:px-3 py-1.5 bg-slate-50 border-b border-slate-200 shrink-0">
-      {/* Active cell coordinate */}
-      <div
-        className="w-14 sm:w-16 h-8 flex items-center justify-center rounded-md bg-white border border-slate-200 text-xs font-semibold text-slate-800 shrink-0 tabular-nums"
+      {/* Interactive Name Box (tap to type e.g. A1:A10) */}
+      <input
+        ref={nameBoxInputRef}
+        type="text"
+        value={nameBoxDraft}
+        onFocus={(e) => {
+          setIsNameBoxFocused(true);
+          e.currentTarget.select();
+        }}
+        onChange={(e) => setNameBoxDraft(e.target.value.toUpperCase())}
+        onBlur={handleNameBoxCommit}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            handleNameBoxCommit();
+            e.currentTarget.blur();
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            setNameBoxDraft(activeRangeRef);
+            setIsNameBoxFocused(false);
+            e.currentTarget.blur();
+          }
+        }}
+        aria-label="Koordinat atau blok sel"
+        title="Ketuk untuk lompat atau blok sel (contoh: A1:A10)"
+        className={`h-8 px-1.5 text-center rounded-md bg-white border text-xs font-semibold text-slate-800 shrink-0 tabular-nums outline-none transition-all ${
+          isNameBoxFocused
+            ? 'w-24 sm:w-28 border-emerald-600 ring-1 ring-emerald-600/20'
+            : isRangeDisplay
+            ? 'w-20 sm:w-24 border-emerald-300 bg-emerald-50/60 text-emerald-800'
+            : 'w-14 sm:w-16 border-slate-200 hover:border-slate-300'
+        }`}
         style={{ fontFamily: 'var(--font-mono)' }}
-        title="Sel Aktif (Target Scan QRIS)"
-      >
-        {activeCellRef}
-      </div>
+      />
 
       {/* Undo / Redo */}
-      <div className="hidden sm:flex items-center gap-0.5 shrink-0">
+      <div className="flex items-center gap-0.5 shrink-0">
         <button
           type="button"
           onClick={onUndo}

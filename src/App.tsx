@@ -1,24 +1,33 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
+  ClipboardCopy,
+  ClipboardPaste,
   Edit3,
+  Eraser,
   FolderOpen,
+  ImagePlus,
   PaintBucket,
+  Pencil,
   Plus,
   QrCode,
-  Undo2,
+  Trash2,
   X,
 } from 'lucide-react';
 import { FileHubModal } from './components/FileHubModal';
 import { FormatToolbar } from './components/FormatToolbar';
 import { FormulaBar } from './components/FormulaBar';
+import { InsertImageModal } from './components/InsertImageModal';
 import { OcrInsertPayload, QrisScannerModal } from './components/QrisScannerModal';
+import { RenameModal } from './components/RenameModal';
 import { SpreadsheetGrid } from './components/SpreadsheetGrid';
 import { TopBar } from './components/TopBar';
 import {
   CellCoord,
   CellData,
+  CellImage,
   CellPrimitive,
+  CellRange,
   CellStyle,
   QrisInputMode,
   QrisParsedData,
@@ -29,6 +38,11 @@ import {
   cellKey,
   coordToCellRef,
   evaluateWorkbook,
+  formatRangeRef,
+  getSheetBounds,
+  isMultiCellRange,
+  normalizeRange,
+  parseRangeInput,
 } from './utils/formulaEngine';
 import {
   deleteSavedWorkbook,
@@ -37,6 +51,7 @@ import {
   loadActiveWorkbook,
   saveActiveWorkbook,
   saveScanRecord,
+  saveWorkbookRecord,
 } from './utils/offlineStorage';
 import {
   createBlankWorkbook,
@@ -61,6 +76,11 @@ export default function App() {
     createSampleQrisWorkbook()
   );
   const [activeCell, setActiveCell] = useState<CellCoord>({ r: 7, c: 4 }); // E8 ready-to-scan cell
+  const [selectionRange, setSelectionRange] = useState<CellRange>({
+    start: { r: 7, c: 4 },
+    end: { r: 7, c: 4 },
+  });
+  const [clipboardCells, setClipboardCells] = useState<CellData[][] | null>(null);
   const [showFormulas, setShowFormulas] = useState(false);
 
   const [undoStack, setUndoStack] = useState<WorkbookData[]>([]);
@@ -70,14 +90,39 @@ export default function App() {
   const [scanHistory, setScanHistory] = useState<QrisScanRecord[]>([]);
 
   const [isScannerOpen, setIsScannerOpen] = useState(false);
+  const [isInsertImageOpen, setIsInsertImageOpen] = useState(false);
   const [isFileHubOpen, setIsFileHubOpen] = useState(false);
+  const [renameTarget, setRenameTarget] = useState<
+    { type: 'active' } | { type: 'saved'; wb: WorkbookData } | null
+  >(null);
+  const [deleteSheetTarget, setDeleteSheetTarget] = useState<{
+    index: number;
+    name: string;
+  } | null>(null);
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+  const [justSaved, setJustSaved] = useState(false);
   const [isMobileColorSheetOpen, setIsMobileColorSheetOpen] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [editTrigger, setEditTrigger] = useState(0);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   const toastTimerRef = useRef<number | null>(null);
+  const savedBadgeTimerRef = useRef<number | null>(null);
   const isHydratedRef = useRef(false);
+  const renamedCustomExportRef = useRef(false);
+
+  const selectSingleCell = useCallback((coord: CellCoord) => {
+    setActiveCell(coord);
+    setSelectionRange({ start: coord, end: coord });
+  }, []);
+
+  const handleChangeSelection = useCallback(
+    (coord: CellCoord, range: CellRange) => {
+      setActiveCell(coord);
+      setSelectionRange(range);
+    },
+    []
+  );
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -97,7 +142,7 @@ export default function App() {
       if (!mounted) return;
       if (storedActive && storedActive.sheets.length > 0) {
         setWorkbook(storedActive);
-        setActiveCell({ r: 0, c: 0 });
+        selectSingleCell({ r: 0, c: 0 });
       }
       setSavedWorkbooks(allSaved);
       setScanHistory(scans);
@@ -106,7 +151,7 @@ export default function App() {
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [selectSingleCell]);
 
   // Persist active workbook offline automatically
   useEffect(() => {
@@ -115,6 +160,7 @@ export default function App() {
       await saveActiveWorkbook(workbook);
       const updatedList = await listSavedWorkbooks();
       setSavedWorkbooks(updatedList);
+      setHasUnsavedChanges(false);
     }, 250);
     return () => window.clearTimeout(timer);
   }, [workbook]);
@@ -148,6 +194,39 @@ export default function App() {
   const activeCellKey = cellKey(activeCell.r, activeCell.c);
   const activeCellData = activeSheet.cells[activeCellKey];
   const activeCellRef = coordToCellRef(activeCell.r, activeCell.c);
+  const activeRangeRef = useMemo(
+    () => formatRangeRef(selectionRange),
+    [selectionRange]
+  );
+  const isMultiSelected = useMemo(
+    () => isMultiCellRange(selectionRange),
+    [selectionRange]
+  );
+
+  const rangeStats = useMemo(() => {
+    const { minR, maxR, minC, maxC } = normalizeRange(selectionRange);
+    const cellCount = (maxR - minR + 1) * (maxC - minC + 1);
+    let numCount = 0;
+    let sum = 0;
+    for (let r = minR; r <= maxR; r++) {
+      for (let c = minC; c <= maxC; c++) {
+        const k = cellKey(r, c);
+        const val = activeEvaluatedMap.has(k)
+          ? activeEvaluatedMap.get(k)
+          : activeSheet.cells[k]?.raw;
+        if (typeof val === 'number' && Number.isFinite(val)) {
+          numCount++;
+          sum += val;
+        }
+      }
+    }
+    return {
+      cellCount,
+      numCount,
+      sum,
+      avg: numCount > 0 ? sum / numCount : 0,
+    };
+  }, [selectionRange, activeEvaluatedMap, activeSheet.cells]);
 
   const activeRawInputValue = useMemo(() => {
     if (!activeCellData) return '';
@@ -160,6 +239,8 @@ export default function App() {
 
   const mutateWorkbook = useCallback(
     (updater: (prev: WorkbookData) => WorkbookData, recordHistory = true) => {
+      setHasUnsavedChanges(true);
+      setJustSaved(false);
       setWorkbook((prev) => {
         if (recordHistory) {
           setUndoStack((u) => [...u.slice(-29), prev]);
@@ -241,11 +322,15 @@ export default function App() {
           if (idx !== prev.activeSheetIndex) return s;
           const prevCell = s.cells[k];
           const updatedCell = parseInputToCell(rawInput, prevCell?.style);
+          if (prevCell?.image) {
+            updatedCell.image = prevCell.image;
+          }
           const nextCells = { ...s.cells };
           if (
             updatedCell.raw === null &&
             !updatedCell.formula &&
-            !updatedCell.style
+            !updatedCell.style &&
+            !updatedCell.image
           ) {
             delete nextCells[k];
           } else {
@@ -266,38 +351,220 @@ export default function App() {
 
   const handleUpdateStyle = useCallback(
     (patch: Partial<CellStyle>) => {
+      const { minR, maxR, minC, maxC } = normalizeRange(selectionRange);
+      mutateWorkbook((prev) => {
+        const sheets = prev.sheets.map((s, idx) => {
+          if (idx !== prev.activeSheetIndex) return s;
+          const nextCells = { ...s.cells };
+          for (let r = minR; r <= maxR; r++) {
+            for (let c = minC; c <= maxC; c++) {
+              const k = cellKey(r, c);
+              const prevCell = nextCells[k] || { raw: null };
+              const mergedStyle: CellStyle = {
+                ...(prevCell.style || {}),
+                ...patch,
+              };
+              if (patch.bgColor === undefined && 'bgColor' in patch) {
+                delete mergedStyle.bgColor;
+              }
+              nextCells[k] = {
+                ...prevCell,
+                style: mergedStyle,
+              };
+            }
+          }
+          return {
+            ...s,
+            cells: nextCells,
+          };
+        });
+        return { ...prev, sheets };
+      });
+    },
+    [selectionRange, mutateWorkbook]
+  );
+
+  const handleInsertImage = useCallback(
+    (image: CellImage, autoFitRow: boolean) => {
       const k = cellKey(activeCell.r, activeCell.c);
       mutateWorkbook((prev) => {
         const sheets = prev.sheets.map((s, idx) => {
           if (idx !== prev.activeSheetIndex) return s;
           const prevCell = s.cells[k] || { raw: null };
-          const mergedStyle: CellStyle = {
-            ...(prevCell.style || {}),
-            ...patch,
-          };
-          if (patch.bgColor === undefined && 'bgColor' in patch) {
-            delete mergedStyle.bgColor;
+          const nextRowHeights = { ...s.rowHeights };
+          if (autoFitRow && (!nextRowHeights[activeCell.r] || nextRowHeights[activeCell.r] < 92)) {
+            nextRowHeights[activeCell.r] = 92;
           }
           return {
             ...s,
+            rowHeights: nextRowHeights,
             cells: {
               ...s.cells,
               [k]: {
                 ...prevCell,
-                style: mergedStyle,
+                image,
               },
             },
           };
         });
         return { ...prev, sheets };
       });
+      showToast(`Gambar disisipkan ke ${activeCellRef}`);
     },
-    [activeCell, mutateWorkbook]
+    [activeCell, activeCellRef, mutateWorkbook, showToast]
   );
 
+  const handleRemoveImage = useCallback(() => {
+    const k = cellKey(activeCell.r, activeCell.c);
+    mutateWorkbook((prev) => {
+      const sheets = prev.sheets.map((s, idx) => {
+        if (idx !== prev.activeSheetIndex) return s;
+        const prevCell = s.cells[k];
+        if (!prevCell) return s;
+        const nextCells = { ...s.cells };
+        const rest = { ...prevCell };
+        delete rest.image;
+        if (rest.raw === null && !rest.formula && !rest.style) {
+          delete nextCells[k];
+        } else {
+          nextCells[k] = rest;
+        }
+        return { ...s, cells: nextCells };
+      });
+      return { ...prev, sheets };
+    });
+    showToast(`Gambar dihapus dari ${activeCellRef}`);
+  }, [activeCell, activeCellRef, mutateWorkbook, showToast]);
+
   const handleClearCell = useCallback(() => {
-    handleCommitCell(activeCell, '');
-  }, [activeCell, handleCommitCell]);
+    const { minR, maxR, minC, maxC } = normalizeRange(selectionRange);
+    mutateWorkbook((prev) => {
+      const sheets = prev.sheets.map((s, idx) => {
+        if (idx !== prev.activeSheetIndex) return s;
+        const nextCells = { ...s.cells };
+        for (let r = minR; r <= maxR; r++) {
+          for (let c = minC; c <= maxC; c++) {
+            const k = cellKey(r, c);
+            const prevCell = nextCells[k];
+            if (!prevCell) continue;
+            if (prevCell.style) {
+              nextCells[k] = { raw: null, style: prevCell.style };
+            } else {
+              delete nextCells[k];
+            }
+          }
+        }
+        return { ...s, cells: nextCells };
+      });
+      return { ...prev, sheets };
+    });
+    if (isMultiSelected) {
+      showToast(`Isi blok ${activeRangeRef} dihapus`);
+    }
+  }, [selectionRange, isMultiSelected, activeRangeRef, mutateWorkbook, showToast]);
+
+  const handleCopyRange = useCallback(() => {
+    const { minR, maxR, minC, maxC } = normalizeRange(selectionRange);
+    const matrix: CellData[][] = [];
+    const tsvLines: string[] = [];
+    for (let r = minR; r <= maxR; r++) {
+      const rowData: CellData[] = [];
+      const tsvCols: string[] = [];
+      for (let c = minC; c <= maxC; c++) {
+        const k = cellKey(r, c);
+        const cell = activeSheet.cells[k];
+        rowData.push(cell ? { ...cell } : { raw: null });
+        const txt = cell?.formula
+          ? cell.formula
+          : cell?.raw !== null && cell?.raw !== undefined
+          ? String(cell.raw)
+          : '';
+        tsvCols.push(txt);
+      }
+      matrix.push(rowData);
+      tsvLines.push(tsvCols.join('\t'));
+    }
+    setClipboardCells(matrix);
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(tsvLines.join('\n')).catch(() => {});
+    }
+    showToast(`Disalin: ${activeRangeRef}`);
+  }, [selectionRange, activeSheet.cells, activeRangeRef, showToast]);
+
+  const handlePasteRange = useCallback(async () => {
+    let matrix = clipboardCells;
+    if (!matrix && navigator.clipboard?.readText) {
+      try {
+        const clipText = await navigator.clipboard.readText();
+        if (clipText) {
+          matrix = clipText.split(/\r?\n/).map((line) =>
+            line.split('\t').map((cellText) => parseInputToCell(cellText))
+          );
+        }
+      } catch {
+        // Clipboard read permission denied; rely on internal clipboard
+      }
+    }
+    if (!matrix || matrix.length === 0) {
+      showToast('Belum ada sel yang disalin');
+      return;
+    }
+
+    const startR = activeCell.r;
+    const startC = activeCell.c;
+    const pasteRows = matrix.length;
+    const pasteCols = matrix[0]?.length || 1;
+
+    mutateWorkbook((prev) => {
+      const sheets = prev.sheets.map((s, idx) => {
+        if (idx !== prev.activeSheetIndex) return s;
+        const nextCells = { ...s.cells };
+        matrix!.forEach((rowCells, rOff) => {
+          rowCells.forEach((cellData, cOff) => {
+            const tr = startR + rOff;
+            const tc = startC + cOff;
+            const k = cellKey(tr, tc);
+            if (
+              cellData.raw === null &&
+              !cellData.formula &&
+              !cellData.style &&
+              !cellData.image
+            ) {
+              delete nextCells[k];
+            } else {
+              nextCells[k] = { ...cellData };
+            }
+          });
+        });
+        return {
+          ...s,
+          rowCount: Math.max(s.rowCount, startR + pasteRows + 3),
+          colCount: Math.max(s.colCount, startC + pasteCols + 2),
+          cells: nextCells,
+        };
+      });
+      return { ...prev, sheets };
+    });
+
+    const endCoord = { r: startR + pasteRows - 1, c: startC + pasteCols - 1 };
+    setSelectionRange({ start: activeCell, end: endCoord });
+    showToast(`Ditempel ke ${coordToCellRef(startR, startC)}`);
+  }, [clipboardCells, activeCell, mutateWorkbook, showToast]);
+
+  const handleNavigateRange = useCallback(
+    (rangeText: string): boolean => {
+      const { rows, cols } = getSheetBounds(activeSheet);
+      const parsed = parseRangeInput(rangeText, rows, cols);
+      if (!parsed) {
+        showToast('Format sel tidak valid (contoh: A1:A10)');
+        return false;
+      }
+      setActiveCell(parsed.activeCell);
+      setSelectionRange(parsed.range);
+      return true;
+    },
+    [activeSheet, showToast]
+  );
 
   const handleAddRow = useCallback(() => {
     mutateWorkbook((prev) => {
@@ -340,7 +607,11 @@ export default function App() {
 
   const handleAddSheet = () => {
     mutateWorkbook((prev) => {
-      const nextNum = prev.sheets.length + 1;
+      const existingNames = new Set(prev.sheets.map((s) => s.name.toLowerCase()));
+      let nextNum = prev.sheets.length + 1;
+      while (existingNames.has(`sheet${nextNum}`)) {
+        nextNum++;
+      }
       const newSheet = {
         id: `sheet-${Date.now()}`,
         name: `Sheet${nextNum}`,
@@ -357,8 +628,37 @@ export default function App() {
         activeSheetIndex: prev.sheets.length,
       };
     });
-    setActiveCell({ r: 0, c: 0 });
+    selectSingleCell({ r: 0, c: 0 });
   };
+
+  const handleConfirmDeleteSheet = useCallback(() => {
+    if (!deleteSheetTarget) return;
+    if (workbook.sheets.length <= 1) {
+      showToast('Minimal harus ada 1 sheet dalam file');
+      setDeleteSheetTarget(null);
+      return;
+    }
+
+    const { index, name } = deleteSheetTarget;
+    mutateWorkbook((prev) => {
+      if (prev.sheets.length <= 1) return prev;
+      const nextSheets = prev.sheets.filter((_, idx) => idx !== index);
+      let nextActiveIdx = prev.activeSheetIndex;
+      if (prev.activeSheetIndex === index) {
+        nextActiveIdx = Math.min(index, nextSheets.length - 1);
+      } else if (prev.activeSheetIndex > index) {
+        nextActiveIdx = prev.activeSheetIndex - 1;
+      }
+      return {
+        ...prev,
+        sheets: nextSheets,
+        activeSheetIndex: nextActiveIdx,
+      };
+    });
+    selectSingleCell({ r: 0, c: 0 });
+    setDeleteSheetTarget(null);
+    showToast(`Sheet "${name}" dihapus`);
+  }, [deleteSheetTarget, workbook.sheets.length, mutateWorkbook, selectSingleCell, showToast]);
 
   // Real-time QRIS scan -> active cell insertion
   const handleApplyQrisScan = useCallback(
@@ -468,10 +768,10 @@ export default function App() {
       );
 
       if (autoAdvance) {
-        setActiveCell({ r: targetRow + 1, c: targetCol });
+        selectSingleCell({ r: targetRow + 1, c: targetCol });
       }
     },
-    [activeCell, activeSheet.name, mutateWorkbook, showToast]
+    [activeCell, activeSheet.name, mutateWorkbook, selectSingleCell, showToast]
   );
 
   // Offline OCR text / number -> active cell(s) insertion
@@ -545,22 +845,83 @@ export default function App() {
       );
 
       if (payload.autoAdvance) {
-        setActiveCell({ r: targetRow + rowsWritten, c: targetCol });
+        selectSingleCell({ r: targetRow + rowsWritten, c: targetCol });
       }
     },
-    [activeCell, mutateWorkbook, showToast]
+    [activeCell, mutateWorkbook, selectSingleCell, showToast]
+  );
+
+  // Explicit Save to offline IndexedDB storage + Ctrl+S
+  const handleSaveWorkbook = useCallback(async () => {
+    const stamped: WorkbookData = { ...workbook, updatedAt: Date.now() };
+    await saveActiveWorkbook(stamped);
+    const updatedList = await listSavedWorkbooks();
+    setSavedWorkbooks(updatedList);
+    setHasUnsavedChanges(false);
+    setJustSaved(true);
+    if (savedBadgeTimerRef.current) window.clearTimeout(savedBadgeTimerRef.current);
+    savedBadgeTimerRef.current = window.setTimeout(() => setJustSaved(false), 2000);
+    showToast(`Tersimpan offline: ${stamped.fileName}`);
+  }, [workbook, showToast]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        handleSaveWorkbook();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleSaveWorkbook]);
+
+  const handleConfirmRename = useCallback(
+    async (newFileName: string, newSheetName?: string) => {
+      if (!renameTarget) return;
+
+      if (renameTarget.type === 'active') {
+        renamedCustomExportRef.current = true;
+        mutateWorkbook((prev) => ({
+          ...prev,
+          fileName: newFileName,
+          sheets: prev.sheets.map((s, idx) =>
+            idx === prev.activeSheetIndex && newSheetName
+              ? { ...s, name: newSheetName }
+              : s
+          ),
+        }));
+        showToast(`Nama diubah: ${newFileName}`);
+      } else {
+        const target = renameTarget.wb;
+        const updated: WorkbookData = {
+          ...target,
+          fileName: newFileName,
+          updatedAt: Date.now(),
+        };
+        await saveWorkbookRecord(updated);
+        setSavedWorkbooks(await listSavedWorkbooks());
+        if (target.id === workbook.id) {
+          renamedCustomExportRef.current = true;
+          setWorkbook((prev) => ({ ...prev, fileName: newFileName }));
+        }
+        showToast(`Nama diubah: ${newFileName}`);
+      }
+    },
+    [renameTarget, mutateWorkbook, workbook.id, showToast]
   );
 
   // Import XLSX
   const handleImportFile = async (file: File) => {
     const buffer = await file.arrayBuffer();
     const imported = await importXlsxFile(buffer, file.name);
+    renamedCustomExportRef.current = false;
     setUndoStack([]);
     setRedoStack([]);
     setWorkbook(imported);
-    setActiveCell({ r: 0, c: 0 });
+    selectSingleCell({ r: 0, c: 0 });
     await saveActiveWorkbook(imported);
     setSavedWorkbooks(await listSavedWorkbooks());
+    setHasUnsavedChanges(false);
     showToast(`Berhasil import ${file.name}`);
   };
 
@@ -575,7 +936,10 @@ export default function App() {
       type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     });
     const baseName = workbook.fileName.replace(/\.xlsx$/i, '');
-    return { blob, outName: `${baseName}_updated.xlsx` };
+    const outName = renamedCustomExportRef.current
+      ? `${baseName}.xlsx`
+      : `${baseName}_updated.xlsx`;
+    return { blob, outName };
   };
 
   const handleExportXlsx = async () => {
@@ -627,6 +991,10 @@ export default function App() {
       <TopBar
         fileName={workbook.fileName}
         formulaCount={formulaCount}
+        hasUnsavedChanges={hasUnsavedChanges}
+        justSaved={justSaved}
+        onSaveWorkbook={handleSaveWorkbook}
+        onOpenRename={() => setRenameTarget({ type: 'active' })}
         onOpenFileHub={() => setIsFileHubOpen(true)}
         onExportXlsx={handleExportXlsx}
         onOpenScanner={() => setIsScannerOpen(true)}
@@ -635,7 +1003,7 @@ export default function App() {
 
       {/* Formula Bar */}
       <FormulaBar
-        activeCellRef={activeCellRef}
+        activeRangeRef={activeRangeRef}
         rawInputValue={activeRawInputValue}
         hasFormula={Boolean(activeCellData?.formula)}
         showFormulas={showFormulas}
@@ -645,26 +1013,100 @@ export default function App() {
         onUndo={handleUndo}
         onRedo={handleRedo}
         onCommitValue={(val) => handleCommitCell(activeCell, val)}
+        onNavigateRange={handleNavigateRange}
       />
 
       {/* Formatting & Cell Coloring Bar */}
       <FormatToolbar
         currentStyle={activeCellData?.style}
+        hasImage={Boolean(activeCellData?.image)}
+        hasClipboard={Boolean(clipboardCells)}
         onUpdateStyle={handleUpdateStyle}
+        onOpenInsertImage={() => setIsInsertImageOpen(true)}
+        onCopy={handleCopyRange}
+        onPaste={handlePasteRange}
         onClearCell={handleClearCell}
         onAddRow={handleAddRow}
         onAddCol={handleAddCol}
       />
+
+      {/* Contextual Range Action & Stats Bar when multiple cells are blocked */}
+      {isMultiSelected && (
+        <div className="flex items-center justify-between gap-2 px-2.5 sm:px-3 py-1 bg-emerald-50 border-b border-emerald-200 text-xs shrink-0 overflow-x-auto no-scrollbar">
+          <div className="flex items-center gap-2 whitespace-nowrap shrink-0">
+            <span
+              className="px-1.5 py-0.5 rounded bg-emerald-600 text-white font-semibold text-[11px] tabular-nums"
+              style={{ fontFamily: 'var(--font-mono)' }}
+            >
+              {activeRangeRef}
+            </span>
+            <span className="text-emerald-900 font-medium">
+              {rangeStats.cellCount} sel
+            </span>
+            {rangeStats.numCount > 0 && (
+              <span
+                className="text-emerald-800 bg-white/80 px-2 py-0.5 rounded border border-emerald-200 tabular-nums"
+                style={{ fontFamily: 'var(--font-mono)' }}
+              >
+                Total: {rangeStats.sum.toLocaleString('id-ID')}
+                {rangeStats.numCount > 1
+                  ? ` · Rata2: ${Math.round(rangeStats.avg).toLocaleString('id-ID')}`
+                  : ''}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={handleCopyRange}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white border border-emerald-200 text-emerald-800 hover:bg-emerald-100 font-medium"
+            >
+              <ClipboardCopy className="w-3.5 h-3.5" />
+              <span>Salin</span>
+            </button>
+            {clipboardCells && (
+              <button
+                type="button"
+                onClick={handlePasteRange}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white border border-emerald-200 text-emerald-800 hover:bg-emerald-100 font-medium"
+              >
+                <ClipboardPaste className="w-3.5 h-3.5" />
+                <span>Tempel</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleClearCell}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white border border-rose-200 text-rose-700 hover:bg-rose-50 font-medium"
+            >
+              <Eraser className="w-3.5 h-3.5" />
+              <span>Hapus</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => selectSingleCell(activeCell)}
+              className="p-1 rounded text-emerald-700 hover:bg-emerald-100"
+              title="Tutup blok sel"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Main XLSX Grid Viewport */}
       <SpreadsheetGrid
         sheet={activeSheet}
         evaluatedCells={activeEvaluatedMap}
         activeCell={activeCell}
+        selectionRange={selectionRange}
         showFormulas={showFormulas}
         externalEditTrigger={editTrigger}
-        onSelectCell={setActiveCell}
+        onChangeSelection={handleChangeSelection}
         onCommitCell={handleCommitCell}
+        onClearRange={handleClearCell}
+        onCopyRange={handleCopyRange}
+        onPasteRange={handlePasteRange}
         onResizeColumn={handleResizeColumn}
       />
 
@@ -673,21 +1115,50 @@ export default function App() {
         {workbook.sheets.map((s, idx) => {
           const isCurrent = idx === workbook.activeSheetIndex;
           return (
-            <button
+            <div
               key={s.id}
-              type="button"
-              onClick={() => {
-                setWorkbook((prev) => ({ ...prev, activeSheetIndex: idx }));
-                setActiveCell({ r: 0, c: 0 });
-              }}
-              className={`px-3 py-1 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+              className={`inline-flex items-center rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
                 isCurrent
                   ? 'bg-white text-emerald-700 font-semibold shadow-sm border border-slate-200'
                   : 'text-slate-600 hover:bg-slate-200/70'
               }`}
             >
-              {s.name}
-            </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setWorkbook((prev) => ({ ...prev, activeSheetIndex: idx }));
+                  selectSingleCell({ r: 0, c: 0 });
+                }}
+                onDoubleClick={() => setRenameTarget({ type: 'active' })}
+                className="px-2.5 py-1 text-left"
+              >
+                {s.name}
+              </button>
+              {isCurrent && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setRenameTarget({ type: 'active' })}
+                    className="px-1 py-1 text-slate-400 hover:text-emerald-700"
+                    title="Ubah nama file atau sheet (Rename)"
+                  >
+                    <Pencil className="w-3 h-3" />
+                  </button>
+                  {workbook.sheets.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDeleteSheetTarget({ index: idx, name: s.name })
+                      }
+                      className="pr-2 pl-0.5 py-1 text-slate-400 hover:text-rose-600"
+                      title={`Hapus sheet ${s.name}`}
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
           );
         })}
         <button
@@ -714,11 +1185,11 @@ export default function App() {
 
         <button
           type="button"
-          onClick={() => setIsMobileColorSheetOpen(true)}
+          onClick={() => setIsInsertImageOpen(true)}
           className="flex flex-col items-center justify-center min-h-[44px] text-slate-600 active:text-emerald-700"
         >
-          <PaintBucket className="w-4 h-4" />
-          <span className="text-[10px] font-medium mt-0.5">Warna</span>
+          <ImagePlus className="w-4 h-4" />
+          <span className="text-[10px] font-medium mt-0.5">Gambar</span>
         </button>
 
         {/* Primary Thumb CTA: Scan QRIS */}
@@ -735,12 +1206,11 @@ export default function App() {
 
         <button
           type="button"
-          onClick={handleUndo}
-          disabled={undoStack.length === 0}
-          className="flex flex-col items-center justify-center min-h-[44px] text-slate-600 disabled:opacity-30"
+          onClick={() => setIsMobileColorSheetOpen(true)}
+          className="flex flex-col items-center justify-center min-h-[44px] text-slate-600 active:text-emerald-700"
         >
-          <Undo2 className="w-4 h-4" />
-          <span className="text-[10px] font-medium mt-0.5">Undo</span>
+          <PaintBucket className="w-4 h-4" />
+          <span className="text-[10px] font-medium mt-0.5">Warna</span>
         </button>
 
         <button
@@ -766,7 +1236,9 @@ export default function App() {
             <div className="w-10 h-1 bg-slate-300 rounded-full mx-auto" />
             <div className="flex items-center justify-between">
               <span className="text-sm font-bold text-slate-900">
-                Warnai Sel {activeCellRef}
+                {isMultiSelected
+                  ? `Warnai Blok ${activeRangeRef}`
+                  : `Warnai Sel ${activeCellRef}`}
               </span>
               <button
                 type="button"
@@ -830,6 +1302,82 @@ export default function App() {
         onApplyOcr={handleApplyOcr}
       />
 
+      {/* Insert Image Modal */}
+      <InsertImageModal
+        isOpen={isInsertImageOpen}
+        activeCellRef={activeCellRef}
+        existingImage={activeCellData?.image}
+        onClose={() => setIsInsertImageOpen(false)}
+        onInsertImage={handleInsertImage}
+        onRemoveImage={handleRemoveImage}
+      />
+
+      {/* Delete Sheet Confirmation Modal */}
+      {deleteSheetTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/60 backdrop-blur-sm sm:p-4"
+          onClick={() => setDeleteSheetTarget(null)}
+        >
+          <div
+            className="w-full sm:max-w-sm bg-white rounded-t-3xl sm:rounded-2xl shadow-2xl border border-slate-200 p-4 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center shrink-0">
+                <Trash2 className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <h3
+                  className="text-sm font-bold text-slate-900"
+                  style={{ fontFamily: 'var(--font-display)' }}
+                >
+                  Hapus Sheet "{deleteSheetTarget.name}"?
+                </h3>
+                <p className="text-xs text-slate-600 mt-1">
+                  Seluruh data dan rumus di sheet ini akan dihapus. Anda masih
+                  bisa membatalkannya lewat tombol Undo.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteSheetTarget(null)}
+                className="flex-1 py-2.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeleteSheet}
+                className="flex-1 py-2.5 rounded-xl bg-rose-600 text-white text-xs font-semibold hover:bg-rose-700"
+              >
+                Hapus Sheet
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Rename File & Sheet Modal */}
+      <RenameModal
+        isOpen={Boolean(renameTarget)}
+        initialFileName={
+          renameTarget?.type === 'saved'
+            ? renameTarget.wb.fileName
+            : workbook.fileName
+        }
+        initialSheetName={activeSheet.name}
+        showSheetField={renameTarget?.type === 'active'}
+        title={
+          renameTarget?.type === 'saved'
+            ? 'Ubah Nama File Tersimpan'
+            : 'Ubah Nama File & Sheet'
+        }
+        onClose={() => setRenameTarget(null)}
+        onConfirm={handleConfirmRename}
+      />
+
       {/* File Hub Modal */}
       <FileHubModal
         isOpen={isFileHubOpen}
@@ -840,25 +1388,31 @@ export default function App() {
         onImportFile={handleImportFile}
         onCreateBlank={() => {
           const blank = createBlankWorkbook(`SheetQR_${Date.now().toString().slice(-4)}.xlsx`);
+          renamedCustomExportRef.current = true;
           setUndoStack([]);
           setRedoStack([]);
           setWorkbook(blank);
-          setActiveCell({ r: 0, c: 0 });
+          selectSingleCell({ r: 0, c: 0 });
           showToast('File baru dibuat');
         }}
         onLoadSampleQris={() => {
           const sample = createSampleQrisWorkbook();
+          renamedCustomExportRef.current = false;
           setUndoStack([]);
           setRedoStack([]);
           setWorkbook(sample);
-          setActiveCell({ r: 7, c: 4 });
+          selectSingleCell({ r: 7, c: 4 });
           showToast('Template Rekap QRIS dimuat');
         }}
+        onSaveCurrent={handleSaveWorkbook}
+        onRenameCurrent={() => setRenameTarget({ type: 'active' })}
+        onRenameSavedWorkbook={(wb) => setRenameTarget({ type: 'saved', wb })}
         onSelectSavedWorkbook={(wb) => {
+          renamedCustomExportRef.current = false;
           setUndoStack([]);
           setRedoStack([]);
           setWorkbook(wb);
-          setActiveCell({ r: 0, c: 0 });
+          selectSingleCell({ r: 0, c: 0 });
           showToast(`Membuka ${wb.fileName}`);
         }}
         onDeleteSavedWorkbook={async (id) => {
